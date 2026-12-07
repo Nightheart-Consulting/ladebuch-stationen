@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Ladestationen aus der OCPDB (MobiData BW) als Ergänzung zum Ladesäulenregister.
+
+Die OCPDB bündelt bundesweit die AFIR-Pflichtmeldungen der Betreiber.
+Datensatz: https://mobidata-bw.de/dataset/e-ladesaulen – Datenpaket MobiData BW; NVBW, dl-de/by-2-0.
+Übernommen werden nur die Quellen in QUELLEN, und nur solange die OCPDB dafür die erwartete Lizenz ausweist.
+Neue Quellen oder geänderte Lizenzen werden übersprungen und gemeldet, bis sie geprüft und hier eingetragen sind
+(dann auch die Namensnennung in der App anpassen: Stations.swift und Views.swift).
+
+    python3 tools/stations/ocpdb.py <ausgabe.tsv> [--stand JJJJ-MM-TT] [--mindestens N]
+
+Ausgabeformat wie build.py. Die Daten bleiben in einer eigenen Datei; Dubletten zum Register blendet die App aus.
+"""
+import gzip, json, math, re, sys, time, urllib.parse, urllib.request
+
+API = 'https://api.mobidata-bw.de/ocpdb/api/public/v1'
+# Reihenfolge = Vorrang bei Dubletten: erst Meldungen der Betreiber selbst, dann Sammeldienste
+QUELLEN = {
+    'datex2_tesla': 'cc-zero', 'datex2_enbw': 'cc-by/4.0', 'datex2_ewe': 'cc-zero', 'datex2_smatrics': 'cc-zero',
+    'datex2_wirelane': 'cc-zero', 'datex2_inergia': 'cc-zero', 'datex2_taubert': 'cc-zero',
+    'datex2_chargecloud': 'cc-zero', 'datex2_ecomovement': 'cc-by/4.0', 'datex2_e_clearing_net': 'cc-zero',
+}
+GENERIC = {'ag', 'co', 'kg', 'gmbh', 'mbh', 'se', 'ev', 'eg', 'und', 'the', 'stadtwerke', 'werke', 'energie', 'energy',
+           'strom', 'mobility', 'charge', 'charging', 'power', 'service', 'services', 'deutschland', 'germany'}
+GONE = ('REMOVED', 'PLANNED')
+PAUSE = 3          # Sekunden zwischen zwei Seiten: die Schnittstelle antwortet sonst mit 429
+SAME_PLACE = 75.0    # Meter, wie duplicateRadius in Stations.swift
+
+
+def clean(s):
+    return re.sub(r'\s+', ' ', str(s or '').replace('\\', '/')).strip()
+
+
+def words(s):
+    return {w for w in re.split(r'[^0-9a-zäöüß]+', s.lower()) if len(w) > 1}
+
+
+def same_operator(a, b):
+    x, y = words(a), words(b)
+    return x == y or bool((x & y) - GENERIC)
+
+
+def meters(a, b):
+    p = math.pi / 180
+    x = (b[1] - a[1]) * p * math.cos((a[0] + b[0]) * p / 2)
+    return 6371000 * math.hypot(x, (b[0] - a[0]) * p)
+
+
+def evse_key(evse):
+    key = re.sub(r'[^A-Z0-9]', '', str(evse.get('evse_id') or '').upper())
+    return key if re.match(r'[A-Z]{2}[A-Z0-9]{5,}$', key) else None
+
+
+def kw(connector):
+    watt = connector.get('max_electric_power') or 0
+    return watt / 1000 if 1000 <= watt <= 1_000_000 else 0
+
+
+def groups_of(location, seen):
+    """Eine Meldung → {art: (anzahl_ladepunkte, max_kw)}; bereits gesehene Ladepunkte zählen nicht erneut."""
+    result = {}
+    for evse in location.get('evses') or []:
+        if evse.get('status') in GONE or evse.get('presence') in GONE or evse_key(evse) in seen:
+            continue
+        connectors = evse.get('connectors') or []
+        types = [str(c.get('power_type') or '') for c in connectors]
+        kind = 'DC' if 'DC' in types else 'AC' if any(t.startswith('AC') for t in types) else ''
+        count, best = result.get(kind, (0, 0))
+        result[kind] = (count + 1, max([best] + [kw(c) for c in connectors]))
+    return result
+
+
+def build(by_source):
+    """by_source: {quelle: [OCPDB-Standorte]} → sortierte Zeilen wie in build.py"""
+    seen, grid, stations = set(), {}, []
+    for source in QUELLEN:
+        own, ids = {}, set()
+        for loc in sorted(by_source.get(source, []), key=lambda l: str(l.get('original_id') or l.get('id'))):
+            pos = loc.get('coordinates') or {}
+            try:
+                lat, lon = float(pos['latitude']), float(pos['longitude'])
+            except (KeyError, TypeError, ValueError):
+                continue
+            op = next((clean((loc.get(k) or {}).get('name')) for k in ('operator', 'suboperator', 'owner')
+                       if clean((loc.get(k) or {}).get('name'))), '')
+            if not op or loc.get('publish') is False or loc.get('country', 'DEU') != 'DEU' or not (47 < lat < 56) or not (5 < lon < 16):
+                continue
+            for kind, (count, best) in groups_of(loc, seen).items():
+                key = (f'{lat:.5f}', f'{lon:.5f}', op.lower(), kind)
+                if key in own:
+                    own[key]['points'] += count
+                    own[key]['kw'] = max(own[key]['kw'], best)
+                else:
+                    own[key] = {'id': f"ocpdb:{source}:{clean(loc.get('original_id') or loc.get('id'))}:{kind}", 'op': op,
+                                'pos': (lat, lon), 'kind': kind, 'points': count, 'kw': best,
+                                'street': clean(loc.get('address')), 'plz': clean(loc.get('postal_code')), 'city': clean(loc.get('city'))}
+            ids.update(k for k in map(evse_key, loc.get('evses') or []) if k)
+        # Derselbe Standort aus einer früheren Quelle (ohne passende EVSE-ID) wird nicht doppelt übernommen.
+        # Innerhalb einer Quelle bleibt alles erhalten.
+        fresh = []
+        for s in own.values():
+            cell = (int(s['pos'][0] * 500), int(s['pos'][1] * 500))
+            near = (o for dy in (-1, 0, 1) for dx in (-1, 0, 1) for o in grid.get((cell[0] + dy, cell[1] + dx), []))
+            if not any(o['kind'] == s['kind'] and meters(o['pos'], s['pos']) <= SAME_PLACE and same_operator(o['op'], s['op']) for o in near):
+                fresh.append((cell, s))
+        for cell, s in fresh:
+            grid.setdefault(cell, []).append(s)
+            stations.append(s)
+        seen |= ids
+    rows = [(s['id'], s['op'], f"{s['pos'][0]:.5f}", f"{s['pos'][1]:.5f}", str(int(round(s['kw']))), s['street'], s['plz'],
+             s['city'], s['kind'], str(s['points'])) for s in stations]
+    return sorted(rows, key=lambda r: (r[2], r[3], r[0]))
+
+
+def get_json(url):
+    for attempt in range(4):
+        try:
+            request = urllib.request.Request(url, headers={'User-Agent': 'Ladebuch-Stationsimport', 'Accept': 'application/json',
+                                                           'Accept-Encoding': 'gzip'})
+            with urllib.request.urlopen(request, timeout=180) as response:
+                body = response.read()
+                if response.headers.get('Content-Encoding') == 'gzip':
+                    body = gzip.decompress(body)
+                return json.loads(body)
+        except (OSError, ValueError) as error:
+            if attempt == 3:
+                raise
+            print(f'Wiederhole nach Fehler: {error}')
+            time.sleep(20 * (attempt + 1))
+
+
+def licensed(sources):
+    """Quellen aus QUELLEN, deren Lizenz laut OCPDB noch der geprüften entspricht."""
+    listed = {s.get('uid'): s.get('attribution_license') for s in sources}
+    for uid, license_name in sorted(listed.items(), key=lambda x: str(x[0])):
+        if uid in QUELLEN and license_name != QUELLEN[uid]:
+            print(f'ÜBERSPRUNGEN (Lizenz geändert): {uid} jetzt {license_name}')
+        elif uid not in QUELLEN and uid != 'bnetza_api':
+            print(f'Nicht übernommen (ungeprüft): {uid}, Lizenz {license_name}')
+    return [uid for uid in QUELLEN if listed.get(uid) == QUELLEN[uid]]
+
+
+def slim(location):
+    """Nur die benötigten Felder behalten: der Abruf läuft in einem Container mit 1 GB Speicher."""
+    keep = {k: location.get(k) for k in ('id', 'original_id', 'operator', 'suboperator', 'owner', 'publish', 'country',
+                                         'coordinates', 'address', 'postal_code', 'city') if location.get(k) is not None}
+    keep['evses'] = [{'evse_id': e.get('evse_id'), 'status': e.get('status'), 'presence': e.get('presence'),
+                      'connectors': [{'power_type': c.get('power_type'), 'max_electric_power': c.get('max_electric_power')}
+                                     for c in e.get('connectors') or []]} for e in location.get('evses') or []]
+    return keep
+
+
+def fetch(source, get=get_json):
+    items, offset = [], 0
+    while True:
+        # country grenzt den Abruf auf Deutschland ein: mehrere Quellen melden europaweit
+        query = urllib.parse.urlencode({'source_uid': source, 'country': 'DEU', 'sorted_by': 'id', 'limit': 1000, 'offset': offset})
+        started = time.monotonic()
+        page = get(f'{API}/locations?{query}')
+        items += map(slim, page['items'])
+        print(f"{source}: {len(items)}/{page.get('total_count', '?')} ({time.monotonic() - started:.0f} s)")
+        following = page.get('next_offset')
+        if following is None or following <= offset:
+            break
+        offset = following
+        if get is get_json:
+            time.sleep(PAUSE)
+    if len(items) < page.get('total_count', 0) * 0.98:
+        raise SystemExit(f"{source}: nur {len(items)} von {page['total_count']} Standorten erhalten")
+    return items
+
+
+def option(argv, name, default):
+    return argv[argv.index(name) + 1] if name in argv else default
+
+
+def main(argv, get=get_json):
+    if len(argv) < 2:
+        print(__doc__)
+        return 2
+    listed = get(f'{API}/sources')
+    by_source = {}
+    for source in licensed(listed['items'] if isinstance(listed, dict) else listed):
+        by_source[source] = fetch(source, get)
+        print(f'{source}: fertig, {len(by_source[source])} Standorte')
+    rows = build(by_source)
+    # Unvollständige Antworten dürfen die vorhandene Datei nicht ersetzen
+    if len(rows) < int(option(argv, '--mindestens', '0')):
+        print(f'Zu wenige Stationen: {len(rows)}')
+        return 1
+    with open(argv[1], 'w', encoding='utf-8', newline='\n') as f:
+        f.write(f'#quelle=OCPDB (MobiData BW; NVBW)\tlizenz=dl-de/by-2-0\tstand={option(argv, "--stand", "")}\tanzahl={len(rows)}\n')
+        for row in rows:
+            f.write('\t'.join(row) + '\n')
+    print(f'OCPDB-Stationen: {len(rows)}')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv))
