@@ -26,6 +26,18 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Signaturschlüssel vorhanden?
+        # Früh scheitern, bevor der 20-Minuten-Abruf läuft
+        env:
+          STATIONEN_SIGNING_KEY: ${{ secrets.STATIONEN_SIGNING_KEY }}
+        run: |
+          [ -n "$STATIONEN_SIGNING_KEY" ] || { echo "Secret STATIONEN_SIGNING_KEY fehlt (Settings > Secrets and variables > Actions)"; exit 1; }
+          umask 077
+          printf '%s\n' "$STATIONEN_SIGNING_KEY" > "$RUNNER_TEMP/key.pem"
+          pub="$(openssl pkey -in "$RUNNER_TEMP/key.pem" -pubout -outform DER | tail -c 32 | base64 -w0)"
+          rm -f "$RUNNER_TEMP/key.pem"
+          case " $APP_SCHLUESSEL " in *" $pub "*) echo "Schlüssel passt zur App";; *) echo "Der geheime Schlüssel passt zu keinem Schlüssel in der App ($pub)"; exit 1;; esac
+
       - name: Tests der Werkzeuge
         run: python3 -m unittest discover -s tests
 
