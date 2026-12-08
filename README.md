@@ -1,6 +1,6 @@
 # ladebuch-stationen
 
-Stationsdaten für die Ladebuch-App (nur Deutschland). Die App holt sich hier höchstens einmal pro Woche den neuesten Stand, damit die Daten nicht an App-Veröffentlichungen hängen.
+Stationsdaten für die Ladebuch-App (nur Deutschland). Die App holt sich hier höchstens einmal pro Woche (oder auf Knopfdruck) den neuesten Stand, damit die Daten nicht an App-Veröffentlichungen hängen.
 
 Dieses Repository enthält nur öffentliche Daten und die Werkzeuge, die sie erzeugen. Es enthält keine Nutzerdaten. Die App sendet beim Abruf keinen Standort und keine Kennung, an GitHub gehen nur IP-Adresse und Zeitpunkt.
 
@@ -15,10 +15,10 @@ Der Zweig `daten` wird bei jeder Änderung neu angelegt und überschrieben, dami
 
 ## Ablauf
 
-Der Workflow läuft montags 04:17 UTC und auf Knopfdruck (Actions → „Stationsdaten aktualisieren“ → Run workflow). Fremde Beiträge lösen nichts aus.
+Der Workflow läuft täglich 03:17 UTC und auf Knopfdruck (Actions → „Stationsdaten aktualisieren“ → Run workflow). Fremde Beiträge lösen nichts aus.
 
 1. Ladesäulenregister der Bundesnetzagentur laden und aufbereiten (`tools/build.py`). Ein Register mit gleichem oder älterem Stand ersetzt die vorhandene Datei nicht.
-2. Ergänzung aus der OCPDB von MobiData BW abrufen (`tools/ocpdb.py`, gut 20 Minuten, mit Pause zwischen den Seiten). Schlägt das fehl oder hat sich nichts geändert, bleibt die vorhandene Datei.
+2. Ergänzung aus der OCPDB von MobiData BW abrufen (`tools/ocpdb.py`): ein Vollabruf über `ocpi/3.0/locations`, alle geprüften Quellen in einer Abfrage, Seiten zu 1000 Standorten mit kurzer Pause (Massenabfragen sind auf 60 pro Minute begrenzt). So empfiehlt es MobiData BW (Auskunft vom 08.12.2026); die Daten werden hier gepuffert, die App fragt die OCPDB nie selbst ab. Schlägt das fehl oder hat sich nichts geändert, bleibt die vorhandene Datei.
 3. Versionsdatei `stationen.json` erzeugen (Stand, Größe, SHA-256, Stationszahl je Datei) und mit Ed25519 signieren (`stationen.json.sig`, Base64 über die Bytes der Versionsdatei).
 4. Nur bei einer Änderung: Zweig `daten` aktualisieren.
 
@@ -30,10 +30,10 @@ Der geheime Schlüssel liegt als Secret `STATIONEN_SIGNING_KEY` in diesem Reposi
 
 ## Datenquellen und Namensnennung
 
-Daten: Bundesnetzagentur.de, Eco-Movement, EnBW AG (CC BY 4.0), MobiData BW; NVBW (dl-de/by-2-0), bearbeitet.
+Daten: Bundesnetzagentur.de, Eco-Movement, EnBW AG (CC BY 4.0), Datensatz „E-Ladesäulen“ (OCPDB) von MobiData BW; NVBW (dl-de/by-2-0), bearbeitet.
 
 - Ladesäulenregister der Bundesnetzagentur: CC BY 4.0, „Bundesnetzagentur.de“. Bearbeitet: Ladepunkte am selben Ort, vom selben Betreiber und derselben Art (AC/DC) zu einer Station zusammengefasst, nur Einträge in Betrieb.
-- OCPDB (Open Charge Point Database) von MobiData BW, Datenpaket MobiData BW; NVBW, dl-de/by-2-0. Übernommen werden nur Quellen mit ausgewiesener Lizenz (CC0 oder CC BY 4.0 bei Eco-Movement und EnBW). Quellen ohne Lizenzangabe sind ausgeschlossen. Bearbeitet: nach Betreiber, Ort und Art zusammengefasst.
+- Datensatz „E-Ladesäulen“ (OCPDB, Open Charge Point Database) von MobiData BW; NVBW, Datenlizenz Deutschland – Namensnennung – Version 2.0 (https://www.govdata.de/dl-de/by-2-0), kommerzielle Nutzung erlaubt (Auskunft MobiData BW vom 08.12.2026). Übernommen werden nur Quellen mit ausgewiesener Lizenz (CC0 oder CC BY 4.0 bei Eco-Movement und EnBW). Quellen ohne Lizenzangabe sind ausgeschlossen. Bearbeitet: nach Betreiber, Ort und Art zusammengefasst.
 
 ## Lokal prüfen
 

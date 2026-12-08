@@ -5,7 +5,7 @@ name: Stationsdaten aktualisieren
 # Läuft nur nach Zeitplan oder von Hand, nie durch fremde Beiträge (kein pull_request-Auslöser).
 on:
   schedule:
-    - cron: '17 4 * * 1'        # wöchentlich montags, 04:17 UTC
+    - cron: '17 3 * * *'        # täglich 03:17 UTC (Empfehlung MobiData BW: Vollabruf einmal täglich, nachts)
   workflow_dispatch:
 
 permissions:
@@ -65,7 +65,7 @@ jobs:
       - name: Ergänzung aus der OCPDB (MobiData BW)
         # Schlägt der Abruf fehl, bleibt die bisherige Datei erhalten (ocpdb.py schreibt unvollständige Ergebnisse nicht)
         continue-on-error: true
-        timeout-minutes: 80
+        timeout-minutes: 30
         run: |
           python3 -u tools/ocpdb.py "$RUNNER_TEMP/ocpdb.tsv" --stand "$(date -u +%F)" --mindestens 20000
           python3 tools/pack.py "$RUNNER_TEMP/ocpdb.tsv" "$RUNNER_TEMP/neu/stations-ocpdb.tsv.deflate"

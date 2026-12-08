@@ -2,7 +2,9 @@
 """Ladestationen aus der OCPDB (MobiData BW) als Ergänzung zum Ladesäulenregister.
 
 Die OCPDB bündelt bundesweit die AFIR-Pflichtmeldungen der Betreiber.
-Datensatz: https://mobidata-bw.de/dataset/e-ladesaulen – Datenpaket MobiData BW; NVBW, dl-de/by-2-0.
+Datensatz: E-Ladesäulen (OCPDB), MobiData BW; NVBW, dl-de/by-2-0, https://mobidata-bw.de/dataset/e-ladesaulen
+Abruf wie von MobiData BW empfohlen (Auskunft vom 08.12.2026): ein Vollabruf über die OCPI-3.0-Schnittstelle,
+alle geprüften Quellen in einer Abfrage, gepuffert im Zweig "daten". Die App fragt die OCPDB nie selbst ab.
 Übernommen werden nur die Quellen in QUELLEN, und nur solange die OCPDB dafür die erwartete Lizenz ausweist.
 Neue Quellen oder geänderte Lizenzen werden übersprungen und gemeldet, bis sie geprüft und hier eingetragen sind
 (dann auch die Namensnennung in der App anpassen: Stations.swift und Views.swift).
@@ -13,7 +15,8 @@ Ausgabeformat wie build.py. Die Daten bleiben in einer eigenen Datei; Dubletten 
 """
 import gzip, json, math, re, sys, time, urllib.parse, urllib.request
 
-API = 'https://api.mobidata-bw.de/ocpdb/api/public/v1'
+SOURCES = 'https://api.mobidata-bw.de/ocpdb/api/public/v1/sources'
+LOCATIONS = 'https://api.mobidata-bw.de/ocpdb/api/ocpi/3.0/locations'
 # Reihenfolge = Vorrang bei Dubletten: erst Meldungen der Betreiber selbst, dann Sammeldienste
 QUELLEN = {
     'datex2_tesla': 'cc-zero', 'datex2_enbw': 'cc-by/4.0', 'datex2_ewe': 'cc-zero', 'datex2_smatrics': 'cc-zero',
@@ -23,7 +26,8 @@ QUELLEN = {
 GENERIC = {'ag', 'co', 'kg', 'gmbh', 'mbh', 'se', 'ev', 'eg', 'und', 'the', 'stadtwerke', 'werke', 'energie', 'energy',
            'strom', 'mobility', 'charge', 'charging', 'power', 'service', 'services', 'deutschland', 'germany'}
 GONE = ('REMOVED', 'PLANNED')
-PAUSE = 3          # Sekunden zwischen zwei Seiten: die Schnittstelle antwortet sonst mit 429
+PAUSE = 1.5        # Sekunden zwischen zwei Seiten: Massenabfragen sind auf 60 pro Minute begrenzt, sonst 429
+PAGE = 1000        # größte zulässige Seite
 SAME_PLACE = 75.0    # Meter, wie duplicateRadius in Stations.swift
 
 
@@ -144,30 +148,40 @@ def slim(location):
     """Nur die benötigten Felder behalten: der Abruf läuft in einem Container mit 1 GB Speicher."""
     keep = {k: location.get(k) for k in ('id', 'original_id', 'operator', 'suboperator', 'owner', 'publish', 'country',
                                          'coordinates', 'address', 'postal_code', 'city') if location.get(k) is not None}
+    keep['source'] = location.get('source')
+    # OCPI 3.0: Standort → charging_pool (Ladestationen) → evses → connectors
+    evses = [e for station in location.get('charging_pool') or [] for e in station.get('evses') or []]
     keep['evses'] = [{'evse_id': e.get('evse_id'), 'status': e.get('status'), 'presence': e.get('presence'),
                       'connectors': [{'power_type': c.get('power_type'), 'max_electric_power': c.get('max_electric_power')}
-                                     for c in e.get('connectors') or []]} for e in location.get('evses') or []]
+                                     for c in e.get('connectors') or []]} for e in evses]
     return keep
 
 
-def fetch(source, get=get_json):
-    items, offset = [], 0
+def fetch(sources, get=get_json):
+    """Alle Standorte der geprüften Quellen in Deutschland in einem Durchgang → {quelle: [Standorte]}"""
+    by_source, ids, offset, total = {}, set(), 0, 0
     while True:
-        # country grenzt den Abruf auf Deutschland ein: mehrere Quellen melden europaweit
-        query = urllib.parse.urlencode({'source_uid': source, 'country': 'DEU', 'sorted_by': 'id', 'limit': 1000, 'offset': offset})
+        # country grenzt auf Deutschland ein: mehrere Quellen melden europaweit
+        query = urllib.parse.urlencode({'source_uids': ','.join(sources), 'country': 'DEU', 'sorted_by': 'created',
+                                        'limit': PAGE, 'offset': offset})
         started = time.monotonic()
-        page = get(f'{API}/locations?{query}')
-        items += map(slim, page['items'])
-        print(f"{source}: {len(items)}/{page.get('total_count', '?')} ({time.monotonic() - started:.0f} s)")
+        page = get(f'{LOCATIONS}?{query}')
+        total = page.get('total_count', total)
+        for loc in page['items']:
+            key = (loc.get('source'), str(loc.get('id')))
+            if loc.get('source') in sources and key not in ids:   # Seitenwechsel während des Abrufs: keine Doppelten
+                ids.add(key)
+                by_source.setdefault(loc['source'], []).append(slim(loc))
+        print(f"{len(ids)}/{total} ({time.monotonic() - started:.1f} s)")
         following = page.get('next_offset')
         if following is None or following <= offset:
             break
         offset = following
         if get is get_json:
             time.sleep(PAUSE)
-    if len(items) < page.get('total_count', 0) * 0.98:
-        raise SystemExit(f"{source}: nur {len(items)} von {page['total_count']} Standorten erhalten")
-    return items
+    if len(ids) < total * 0.98:
+        raise SystemExit(f'nur {len(ids)} von {total} Standorten erhalten')
+    return by_source
 
 
 def option(argv, name, default):
@@ -178,18 +192,21 @@ def main(argv, get=get_json):
     if len(argv) < 2:
         print(__doc__)
         return 2
-    listed = get(f'{API}/sources')
-    by_source = {}
-    for source in licensed(listed['items'] if isinstance(listed, dict) else listed):
-        by_source[source] = fetch(source, get)
-        print(f'{source}: fertig, {len(by_source[source])} Standorte')
+    listed = get(SOURCES)
+    sources = licensed(listed['items'] if isinstance(listed, dict) else listed)
+    if not sources:
+        print('Keine Quelle mit geprüfter Lizenz')
+        return 1
+    by_source = fetch(sources, get)
+    for source in sources:
+        print(f'{source}: {len(by_source.get(source, []))} Standorte')
     rows = build(by_source)
     # Unvollständige Antworten dürfen die vorhandene Datei nicht ersetzen
     if len(rows) < int(option(argv, '--mindestens', '0')):
         print(f'Zu wenige Stationen: {len(rows)}')
         return 1
     with open(argv[1], 'w', encoding='utf-8', newline='\n') as f:
-        f.write(f'#quelle=OCPDB (MobiData BW; NVBW)\tlizenz=dl-de/by-2-0\tstand={option(argv, "--stand", "")}\tanzahl={len(rows)}\n')
+        f.write(f'#quelle=E-Ladesäulen (OCPDB), MobiData BW; NVBW\tlizenz=dl-de/by-2-0\tstand={option(argv, "--stand", "")}\tanzahl={len(rows)}\n')
         for row in rows:
             f.write('\t'.join(row) + '\n')
     print(f'OCPDB-Stationen: {len(rows)}')
