@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Versionsdatei für die Stationsdaten (stationen.json), die die App vor dem Laden prüft.
 
-    python3 tools/stations/manifest.py <verzeichnis> <ausgabe.json> [--vorher <alte.json>] [--erzeugt JJJJ-MM-TTThh:mm:ssZ]
+    python3 tools/manifest.py <verzeichnis> <ausgabe.json> [--vorher <alte.json>] [--erzeugt JJJJ-MM-TTThh:mm:ssZ] [--preise]
+
+Mit --preise: Versionsdatei preise.json für adhoc-preise.tsv.deflate (Ad-hoc-Preise, adhoc.py), sonst gleiche Regeln.
+Sie ist bewusst eine eigene Datei: Ältere App-Versionen erwarten in stationen.json genau zwei Dateien.
 
 Liest <verzeichnis>/stations.tsv.deflate und stations-ocpdb.tsv.deflate (roher DEFLATE-Strom, siehe pack.py) und schreibt
 Stand (aus der Kopfzeile), Größe, SHA-256 und Stationszahl. Die Zahl zählt wie die App: nur Zeilen mit mindestens
@@ -12,6 +15,7 @@ import hashlib, json, sys, zlib
 
 FORMAT = 1
 NAMEN = ('stations.tsv.deflate', 'stations-ocpdb.tsv.deflate')
+PREISE = 'adhoc-preise.tsv.deflate'
 UNVERAENDERT = 10
 
 
@@ -60,6 +64,15 @@ def bauen(verzeichnis, erzeugt):
     return {'format': FORMAT, 'stand': staende[0], 'ocpdbStand': staende[1], 'erzeugt': erzeugt, 'dateien': dateien}
 
 
+def bauen_preise(verzeichnis, erzeugt):
+    packed, text = entpacken(f'{verzeichnis}/{PREISE}')
+    stand = kopf(text).get('stand', '')
+    if not stand:
+        sys.exit(f'{PREISE}: Kopfzeile ohne stand=')
+    return {'format': FORMAT, 'stand': stand, 'erzeugt': erzeugt,
+            'dateien': [{'name': PREISE, 'bytes': len(packed), 'sha256': hashlib.sha256(packed).hexdigest(), 'stationen': zaehlen(text)}]}
+
+
 def serialisieren(m):
     return (json.dumps(m, ensure_ascii=True, separators=(',', ':'), sort_keys=True) + '\n').encode()
 
@@ -69,7 +82,7 @@ def main(argv):
         sys.exit(__doc__)
     erzeugt = argv[argv.index('--erzeugt') + 1] if '--erzeugt' in argv else __import__('datetime').datetime.now(
         __import__('datetime').timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-    neu = bauen(argv[1], erzeugt)
+    neu = (bauen_preise if '--preise' in argv else bauen)(argv[1], erzeugt)
     if '--vorher' in argv:
         try:
             alt = json.load(open(argv[argv.index('--vorher') + 1]))
@@ -79,7 +92,7 @@ def main(argv):
         except (OSError, ValueError):
             pass
     open(argv[2], 'wb').write(serialisieren(neu))
-    print(f"Stand Register {neu['stand']}, Ergänzung {neu['ocpdbStand']}: " + ', '.join(f"{d['name']} {d['stationen']} Stationen" for d in neu['dateien']))
+    print(f"Stand {neu['stand']}, Ergänzung {neu.get('ocpdbStand', '-')}: " + ', '.join(f"{d['name']} {d['stationen']} Stationen" for d in neu['dateien']))
     return 0
 
 

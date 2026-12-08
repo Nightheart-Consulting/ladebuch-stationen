@@ -9,7 +9,7 @@ Dieses Repository enthält nur öffentliche Daten und die Werkzeuge, die sie erz
 | Ort | Inhalt |
 |---|---|
 | Zweig `main` | Werkzeuge (`tools/`), Tests (`tests/`), Workflow (`.github/workflows/stationen.yml`) |
-| Zweig `daten` | Nur die Ergebnisse, immer genau ein Commit: `stations.tsv.deflate`, `stations-ocpdb.tsv.deflate`, `stationen.json`, `stationen.json.sig` |
+| Zweig `daten` | Nur die Ergebnisse, immer genau ein Commit: `stations.tsv.deflate`, `stations-ocpdb.tsv.deflate`, `stationen.json`, `stationen.json.sig`; Ad-hoc-Preise: `adhoc-preise.tsv.deflate`, `preise.json`, `preise.json.sig` |
 
 Der Zweig `daten` wird bei jeder Änderung neu angelegt und überschrieben, damit das Repository nicht mit jedem Lauf wächst.
 
@@ -19,8 +19,9 @@ Der Workflow läuft täglich 03:17 UTC und auf Knopfdruck (Actions → „Statio
 
 1. Ladesäulenregister der Bundesnetzagentur laden und aufbereiten (`tools/build.py`). Ein Register mit gleichem oder älterem Stand ersetzt die vorhandene Datei nicht.
 2. Ergänzung aus der OCPDB von MobiData BW abrufen (`tools/ocpdb.py`): ein Vollabruf über `ocpi/3.0/locations`, alle geprüften Quellen in einer Abfrage, Seiten zu 1000 Standorten mit kurzer Pause (Massenabfragen sind auf 60 pro Minute begrenzt). So empfiehlt es MobiData BW (Auskunft vom 08.12.2026); die Daten werden hier gepuffert, die App fragt die OCPDB nie selbst ab. Schlägt das fehl oder hat sich nichts geändert, bleibt die vorhandene Datei.
-3. Versionsdatei `stationen.json` erzeugen (Stand, Größe, SHA-256, Stationszahl je Datei) und mit Ed25519 signieren (`stationen.json.sig`, Base64 über die Bytes der Versionsdatei).
-4. Nur bei einer Änderung: Zweig `daten` aktualisieren.
+3. Ad-hoc-Preise je Station aus `ocpi/3.0/tariffs` und `tariff-associations` (`tools/adhoc.py`): Tarif der meisten Ladepunkte einer Station, brutto in Euro (Preis je kWh, Startgebühr, Minutenpreis ab Minute). Tarife mit Bedingungen nach Tageszeit, Leistung oder Menge werden als „vereinfacht“ markiert. Eigene signierte Versionsdatei `preise.json`, weil ältere App-Versionen in `stationen.json` genau zwei Dateien erwarten.
+4. Versionsdatei `stationen.json` erzeugen (Stand, Größe, SHA-256, Stationszahl je Datei) und mit Ed25519 signieren (`stationen.json.sig`, Base64 über die Bytes der Versionsdatei).
+5. Nur bei einer Änderung: Zweig `daten` aktualisieren.
 
 ## Prüfung in der App
 

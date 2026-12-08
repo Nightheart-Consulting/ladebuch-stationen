@@ -9,7 +9,9 @@ alle geprüften Quellen in einer Abfrage, gepuffert im Zweig "daten". Die App fr
 Neue Quellen oder geänderte Lizenzen werden übersprungen und gemeldet, bis sie geprüft und hier eingetragen sind
 (dann auch die Namensnennung in der App anpassen: Stations.swift und Views.swift).
 
-    python3 tools/stations/ocpdb.py <ausgabe.tsv> [--stand JJJJ-MM-TT] [--mindestens N]
+    python3 tools/ocpdb.py <ausgabe.tsv> [--stand JJJJ-MM-TT] [--mindestens N] [--evses <evses.json>]
+
+--evses schreibt die Zuordnung Station → OCPDB-Ladepunkte für die Ad-hoc-Preise (adhoc.py).
 
 Ausgabeformat wie build.py. Die Daten bleiben in einer eigenen Datei; Dubletten zum Register blendet die App aus.
 """
@@ -60,25 +62,31 @@ def kw(connector):
     return watt / 1000 if 1000 <= watt <= 1_000_000 else 0
 
 
+def kind_of(evse):
+    types = [str(c.get('power_type') or '') for c in evse.get('connectors') or []]
+    return 'DC' if 'DC' in types else 'AC' if any(t.startswith('AC') for t in types) else ''
+
+
 def groups_of(location, seen):
-    """Eine Meldung → {art: (anzahl_ladepunkte, max_kw)}; bereits gesehene Ladepunkte zählen nicht erneut."""
+    """Eine Meldung → {art: (anzahl_ladepunkte, max_kw, [OCPDB-EVSE-uids])}; bereits gesehene Ladepunkte zählen nicht erneut."""
     result = {}
     for evse in location.get('evses') or []:
         if evse.get('status') in GONE or evse.get('presence') in GONE or evse_key(evse) in seen:
             continue
-        connectors = evse.get('connectors') or []
-        types = [str(c.get('power_type') or '') for c in connectors]
-        kind = 'DC' if 'DC' in types else 'AC' if any(t.startswith('AC') for t in types) else ''
-        count, best = result.get(kind, (0, 0))
-        result[kind] = (count + 1, max([best] + [kw(c) for c in connectors]))
+        kind = kind_of(evse)
+        count, best, uids = result.get(kind, (0, 0, []))
+        result[kind] = (count + 1, max([best] + [kw(c) for c in evse.get('connectors') or []]),
+                        uids + ([str(evse['uid'])] if evse.get('uid') is not None else []))
     return result
 
 
-def build(by_source):
-    """by_source: {quelle: [OCPDB-Standorte]} → sortierte Zeilen wie in build.py"""
-    seen, grid, stations = set(), {}, []
+def build(by_source, evses=None):
+    """by_source: {quelle: [OCPDB-Standorte]} → sortierte Zeilen wie in build.py.
+    evses (dict, optional) wird gefüllt: Stations-ID → OCPDB-EVSE-uids. Dazu zählen auch die Ladepunkte, die eine spätere
+    Quelle für dieselbe Station noch einmal meldet; so lassen sich deren Tarife der übernommenen Station zuordnen."""
+    seen, grid, stations, by_key = set(), {}, [], {}
     for source in QUELLEN:
-        own, ids = {}, set()
+        own, ids, keys = {}, {}, set()
         for loc in sorted(by_source.get(source, []), key=lambda l: str(l.get('original_id') or l.get('id'))):
             pos = loc.get('coordinates') or {}
             try:
@@ -89,28 +97,44 @@ def build(by_source):
                        if clean((loc.get(k) or {}).get('name'))), '')
             if not op or loc.get('publish') is False or loc.get('country', 'DEU') != 'DEU' or not (47 < lat < 56) or not (5 < lon < 16):
                 continue
-            for kind, (count, best) in groups_of(loc, seen).items():
+            keys.update(k for k in map(evse_key, loc.get('evses') or []) if k)
+            for evse in loc.get('evses') or []:
+                key = evse_key(evse)
+                if key in by_key and evse.get('uid') is not None:
+                    by_key[key]['uids'].add(str(evse['uid']))     # derselbe Ladepunkt aus einer früheren Quelle
+            for kind, (count, best, uids) in groups_of(loc, seen).items():
                 key = (f'{lat:.5f}', f'{lon:.5f}', op.lower(), kind)
                 if key in own:
                     own[key]['points'] += count
                     own[key]['kw'] = max(own[key]['kw'], best)
+                    own[key]['uids'].update(uids)
                 else:
                     own[key] = {'id': f"ocpdb:{source}:{clean(loc.get('original_id') or loc.get('id'))}:{kind}", 'op': op,
-                                'pos': (lat, lon), 'kind': kind, 'points': count, 'kw': best,
+                                'pos': (lat, lon), 'kind': kind, 'points': count, 'kw': best, 'uids': set(uids),
                                 'street': clean(loc.get('address')), 'plz': clean(loc.get('postal_code')), 'city': clean(loc.get('city'))}
-            ids.update(k for k in map(evse_key, loc.get('evses') or []) if k)
+                for evse in loc.get('evses') or []:
+                    if evse_key(evse) and evse_key(evse) not in seen and kind_of(evse) == kind:
+                        ids[evse_key(evse)] = own[key]
         # Derselbe Standort aus einer früheren Quelle (ohne passende EVSE-ID) wird nicht doppelt übernommen.
         # Innerhalb einer Quelle bleibt alles erhalten.
-        fresh = []
+        fresh, merged = [], {}
         for s in own.values():
             cell = (int(s['pos'][0] * 500), int(s['pos'][1] * 500))
             near = (o for dy in (-1, 0, 1) for dx in (-1, 0, 1) for o in grid.get((cell[0] + dy, cell[1] + dx), []))
-            if not any(o['kind'] == s['kind'] and meters(o['pos'], s['pos']) <= SAME_PLACE and same_operator(o['op'], s['op']) for o in near):
+            same = next((o for o in near if o['kind'] == s['kind'] and meters(o['pos'], s['pos']) <= SAME_PLACE and same_operator(o['op'], s['op'])), None)
+            if same is None:
                 fresh.append((cell, s))
+            else:
+                same['uids'] |= s['uids']
+                merged[id(s)] = same
         for cell, s in fresh:
             grid.setdefault(cell, []).append(s)
             stations.append(s)
-        seen |= ids
+        for key, s in ids.items():
+            by_key[key] = merged.get(id(s), s)
+        seen |= keys
+    if evses is not None:
+        evses.update({s['id']: sorted(s['uids']) for s in stations if s['uids']})
     rows = [(s['id'], s['op'], f"{s['pos'][0]:.5f}", f"{s['pos'][1]:.5f}", str(int(round(s['kw']))), s['street'], s['plz'],
              s['city'], s['kind'], str(s['points'])) for s in stations]
     return sorted(rows, key=lambda r: (r[2], r[3], r[0]))
@@ -151,7 +175,7 @@ def slim(location):
     keep['source'] = location.get('source')
     # OCPI 3.0: Standort → charging_pool (Ladestationen) → evses → connectors
     evses = [e for station in location.get('charging_pool') or [] for e in station.get('evses') or []]
-    keep['evses'] = [{'evse_id': e.get('evse_id'), 'status': e.get('status'), 'presence': e.get('presence'),
+    keep['evses'] = [{'uid': e.get('uid'), 'evse_id': e.get('evse_id'), 'status': e.get('status'), 'presence': e.get('presence'),
                       'connectors': [{'power_type': c.get('power_type'), 'max_electric_power': c.get('max_electric_power')}
                                      for c in e.get('connectors') or []]} for e in evses]
     return keep
@@ -200,7 +224,8 @@ def main(argv, get=get_json):
     by_source = fetch(sources, get)
     for source in sources:
         print(f'{source}: {len(by_source.get(source, []))} Standorte')
-    rows = build(by_source)
+    evses = {}
+    rows = build(by_source, evses)
     # Unvollständige Antworten dürfen die vorhandene Datei nicht ersetzen
     if len(rows) < int(option(argv, '--mindestens', '0')):
         print(f'Zu wenige Stationen: {len(rows)}')
@@ -209,6 +234,9 @@ def main(argv, get=get_json):
         f.write(f'#quelle=E-Ladesäulen (OCPDB), MobiData BW; NVBW\tlizenz=dl-de/by-2-0\tstand={option(argv, "--stand", "")}\tanzahl={len(rows)}\n')
         for row in rows:
             f.write('\t'.join(row) + '\n')
+    if '--evses' in argv:
+        with open(option(argv, '--evses', ''), 'w', encoding='utf-8') as f:
+            json.dump(evses, f, separators=(',', ':'), sort_keys=True)
     print(f'OCPDB-Stationen: {len(rows)}')
     return 0
 
