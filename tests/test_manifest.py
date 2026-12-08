@@ -47,6 +47,17 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(manifest.main(['m', self.d, f'{self.d}/c.json', '--vorher', out]), 0)
         self.assertEqual(json.load(open(f'{self.d}/c.json'))['ocpdbStand'], '2026-12-14')
 
+    def test_preise_eigene_versionsdatei(self):
+        zeilen = '#quelle=x\tstand=2026-12-08\n' + 'ocpdb:a:1:DC\tIONITY\t51.29\t12.13\tDC\t0.6900\t0.00\t0.0000\t0\t0\n' * 3
+        open(f'{self.d}/adhoc-preise.tsv.deflate', 'wb').write(packen(zeilen))
+        out = f'{self.d}/preise.json'
+        self.assertEqual(manifest.main(['m', self.d, out, '--preise', '--erzeugt', '2026-12-08T03:30:00Z']), 0)
+        m = json.load(open(out))
+        self.assertEqual((m['stand'], [d['name'] for d in m['dateien']], m['dateien'][0]['stationen']),
+                         ('2026-12-08', ['adhoc-preise.tsv.deflate'], 3))
+        self.assertNotIn('ocpdbStand', m)
+        self.assertEqual(manifest.main(['m', self.d, f'{self.d}/x.json', '--preise', '--vorher', out]), manifest.UNVERAENDERT)
+
     def test_waehlen(self):
         a, b = f'{self.d}/a', f'{self.d}/b'
         open(a, 'wb').write(packen(tsv('2026-11-12', 3)))
