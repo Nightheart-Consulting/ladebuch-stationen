@@ -99,6 +99,13 @@ class OCPDBTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 ocpdb.main(['x', os.path.join(folder, 'o.tsv')], get)
 
+    def test_wait_after_retry_after(self):
+        import email.message, urllib.error
+        h = email.message.Message(); h['Retry-After'] = '42'
+        self.assertEqual(ocpdb.wait_after(urllib.error.HTTPError('u', 429, 'Too Many Requests', h, None), 0), 42)
+        self.assertEqual(ocpdb.wait_after(OSError('weg'), 1), 60)
+        self.assertEqual(ocpdb.wait_after(OSError('weg'), 9), 180)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -28,7 +28,7 @@ QUELLEN = {
 GENERIC = {'ag', 'co', 'kg', 'gmbh', 'mbh', 'se', 'ev', 'eg', 'und', 'the', 'stadtwerke', 'werke', 'energie', 'energy',
            'strom', 'mobility', 'charge', 'charging', 'power', 'service', 'services', 'deutschland', 'germany'}
 GONE = ('REMOVED', 'PLANNED')
-PAUSE = 1.5        # Sekunden zwischen zwei Seiten: Massenabfragen sind auf 60 pro Minute begrenzt, sonst 429
+PAUSE = 3          # Sekunden zwischen zwei Seiten: Massenabfragen sind begrenzt (60/min je IP, 24 gleichzeitig insgesamt), sonst 429
 PAGE = 1000        # größte zulässige Seite
 SAME_PLACE = 75.0    # Meter, wie duplicateRadius in Stations.swift
 
@@ -140,8 +140,20 @@ def build(by_source, evses=None):
     return sorted(rows, key=lambda r: (r[2], r[3], r[0]))
 
 
+TRIES = 8
+
+
+def wait_after(error, attempt):
+    """Wartezeit vor dem nächsten Versuch: bei 429 die Angabe Retry-After der Schnittstelle, sonst steigend, höchstens 3 Minuten"""
+    retry = getattr(error, 'headers', None) and error.headers.get('Retry-After')
+    try:
+        return min(180, max(5, int(retry)))
+    except (TypeError, ValueError):
+        return min(180, 30 * (attempt + 1))
+
+
 def get_json(url):
-    for attempt in range(4):
+    for attempt in range(TRIES):
         try:
             request = urllib.request.Request(url, headers={'User-Agent': 'Ladebuch-Stationsimport', 'Accept': 'application/json',
                                                            'Accept-Encoding': 'gzip'})
@@ -151,10 +163,11 @@ def get_json(url):
                     body = gzip.decompress(body)
                 return json.loads(body)
         except (OSError, ValueError) as error:
-            if attempt == 3:
+            if attempt == TRIES - 1:
                 raise
-            print(f'Wiederhole nach Fehler: {error}')
-            time.sleep(20 * (attempt + 1))
+            pause = wait_after(error, attempt)
+            print(f'Wiederhole in {pause} s nach Fehler: {error}')
+            time.sleep(pause)
 
 
 def licensed(sources):

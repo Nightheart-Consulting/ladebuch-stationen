@@ -19,7 +19,7 @@ jobs:
   lauf:
     if: ${{ !github.event.repository.fork }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     env:
       # Öffentliche Schlüssel, die in der App eingebaut sind (Plätze 1 und 2). Der geheime Schlüssel muss zu einem davon passen.
       APP_SCHLUESSEL: "HlAh6DVqwKcnomJwTxqLh6PDmkj1m4sAcSugob4YLug= 88LTbgaCoOrip0Ta4XAscojbDIxJ5h6hrgDUacbh40s="
@@ -65,7 +65,8 @@ jobs:
       - name: Ergänzung aus der OCPDB (MobiData BW)
         # Schlägt der Abruf fehl, bleibt die bisherige Datei erhalten (ocpdb.py schreibt unvollständige Ergebnisse nicht)
         continue-on-error: true
-        timeout-minutes: 30
+        # Die Schnittstelle bremst Massenabfragen (429); ein Lauf mit gut 50 Seiten braucht dann 30 bis 60 Minuten
+        timeout-minutes: 90
         run: |
           python3 -u tools/ocpdb.py "$RUNNER_TEMP/ocpdb.tsv" --stand "$(date -u +%F)" --mindestens 20000 --evses "$RUNNER_TEMP/evses.json"
           python3 tools/pack.py "$RUNNER_TEMP/ocpdb.tsv" "$RUNNER_TEMP/neu/stations-ocpdb.tsv.deflate"
@@ -76,7 +77,7 @@ jobs:
       - name: Ad-hoc-Preise aus der OCPDB (MobiData BW)
         # Hinweis in der App beim Wählen einer Station. Schlägt das fehl, bleibt die bisherige Preisdatei.
         continue-on-error: true
-        timeout-minutes: 20
+        timeout-minutes: 30
         run: |
           [ -f "$RUNNER_TEMP/ocpdb.tsv" ] && [ -f "$RUNNER_TEMP/evses.json" ] || { echo "Kein frischer OCPDB-Abruf, Preise bleiben"; exit 0; }
           python3 -u tools/adhoc.py "$RUNNER_TEMP/ocpdb.tsv" "$RUNNER_TEMP/evses.json" "$RUNNER_TEMP/adhoc.tsv" --stand "$(date -u +%F)" --mindestens 100
